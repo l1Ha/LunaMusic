@@ -1,6 +1,7 @@
 package com.luna.music.playback
 
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -21,6 +22,8 @@ class PlaybackStateStore(private val context: Context) {
         val index: Int,
         val positionMs: Long,
         val speed: Float,
+        val shuffle: Boolean = false,
+        val repeatMode: Int = 0,
     )
 
     private object Keys {
@@ -28,14 +31,25 @@ class PlaybackStateStore(private val context: Context) {
         val INDEX = intPreferencesKey("queue_index")
         val POSITION = longPreferencesKey("position_ms")
         val SPEED = floatPreferencesKey("speed")
+        val SHUFFLE = booleanPreferencesKey("shuffle")
+        val REPEAT = intPreferencesKey("repeat_mode")
     }
 
-    suspend fun save(queueIds: List<Long>, index: Int, positionMs: Long, speed: Float) {
+    suspend fun save(
+        queueIds: List<Long>,
+        index: Int,
+        positionMs: Long,
+        speed: Float,
+        shuffle: Boolean = false,
+        repeatMode: Int = 0,
+    ) {
         context.playbackDataStore.edit {
             it[Keys.QUEUE_IDS] = queueIds.joinToString(",")
             it[Keys.INDEX] = index
             it[Keys.POSITION] = positionMs
             it[Keys.SPEED] = speed
+            it[Keys.SHUFFLE] = shuffle
+            it[Keys.REPEAT] = repeatMode
         }
     }
 
@@ -55,6 +69,8 @@ class PlaybackStateStore(private val context: Context) {
             index = prefs[Keys.INDEX] ?: 0,
             positionMs = prefs[Keys.POSITION] ?: 0L,
             speed = prefs[Keys.SPEED] ?: 1f,
+            shuffle = prefs[Keys.SHUFFLE] ?: false,
+            repeatMode = prefs[Keys.REPEAT] ?: 0,
         )
     }
 

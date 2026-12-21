@@ -10,3 +10,10 @@ build/
 *.hprof
 *.keystore
 !debug.keystore
+.kotlin/
+*.log
+*.apk
+*.aab
+*.jks
+app/release/
+.zcode/

@@ -66,33 +66,32 @@ object UpdateManager {
     /**
      * 从 Release 资产中挑选完整版 APK。
      * GitHub API 返回的资产顺序不保证与上传顺序一致（实测 lite 常常排在前面），
-     * 因此绝不能"取第一个 .apk"。优先级：
+     * 因此绝不能"取第一个 .apk"，且**绝不回退到 lite**（完整版装不了 lite）。
+     * 优先级：
      * 1. 精确匹配 LunaMusic-v<version>.apk / LunaMusic-<version>.apk
      * 2. 任意非 lite 的 .apk
-     * 3. 兜底取任意 .apk
+     * 3. 都没有则返回 null（提示用户去 GitHub 手动下载）
      */
     internal fun selectApkAsset(assets: org.json.JSONArray, version: String): JSONObject? {
         val exactNames = setOf("LunaMusic-v$version.apk", "LunaMusic-$version.apk")
-        var fallback: JSONObject? = null
         for (i in 0 until assets.length()) {
             val a = assets.getJSONObject(i)
-            val name = a.optString("name")
-            if (!name.endsWith(".apk")) continue
-            if (fallback == null) fallback = a
-            if (name in exactNames) return a
+            if (a.optString("name") in exactNames) return a
         }
         for (i in 0 until assets.length()) {
             val a = assets.getJSONObject(i)
             val name = a.optString("name")
             if (name.endsWith(".apk") && !name.contains("lite", ignoreCase = true)) return a
         }
-        return fallback
+        return null
     }
 
     suspend fun download(context: Context, release: Release): File? = withContext(Dispatchers.IO) {
         runCatching {
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val final = File(dir, "LunaMusic-${release.version}.apk")
+            // 清洗版本号，防止远端 tag 携带路径分隔符/.. 逃出缓存目录
+            val safeVersion = release.version.replace(Regex("[^0-9A-Za-z._-]"), "_")
+            val final = File(dir, "LunaMusic-$safeVersion.apk")
             val part = File(dir, final.name + ".part")
             val conn = URL(release.downloadUrl).openConnection() as HttpURLConnection
             conn.connectTimeout = 15_000
@@ -110,8 +109,12 @@ object UpdateManager {
                 }
             if (ok) {
                 final.delete()
-                part.renameTo(final)
-                final
+                if (!part.renameTo(final)) {
+                    part.delete()
+                    null
+                } else {
+                    final
+                }
             } else {
                 part.delete()
                 null
@@ -119,11 +122,11 @@ object UpdateManager {
         }.getOrNull()
     }
 
-    fun installApk(context: Context, file: File): Boolean {
+    enum class InstallResult { STARTED, NEED_PERMISSION, FAILED }
+
+    fun installApk(context: Context, file: File): InstallResult {
         // Android 8+ 需要用户先授予“安装未知应用”权限，否则安装界面静默失败
-        if (android.os.Build.VERSION.SDK_INT >= 26 &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
+        if (!context.packageManager.canRequestPackageInstalls()) {
             runCatching {
                 context.startActivity(
                     Intent(
@@ -132,22 +135,21 @@ object UpdateManager {
                     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
             }
-            return false
+            return InstallResult.NEED_PERMISSION
         }
-        return runCatching {
-            val uri: Uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file,
-            )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
+        return if (runCatching {
+                val uri: Uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file,
+                )
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }.isSuccess) InstallResult.STARTED else InstallResult.FAILED
     }
 
     /** 语义化版本比较：a > b 返回正数。 */

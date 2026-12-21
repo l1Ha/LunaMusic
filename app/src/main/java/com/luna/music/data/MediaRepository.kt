@@ -19,28 +19,59 @@ object MediaRepository {
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
+    private val scanMutex = kotlinx.coroutines.sync.Mutex()
+
+    @Volatile
+    private var pendingScan: Triple<Context, List<String>, List<String>>? = null
+
+    /**
+     * 扫描音乐库。扫描进行中再次调用不会丢失：只保留最新一次请求，
+     * 当前扫描结束后用最新参数自动补扫一次。
+     */
     suspend fun scan(
         context: Context,
         folderFilter: List<String> = emptyList(),
         excludedFolders: List<String> = emptyList(),
-    ) = withContext(Dispatchers.IO) {
-        if (_isScanning.value) return@withContext
+    ): Unit = withContext(Dispatchers.IO) {
+        val job = Triple(context.applicationContext, folderFilter, excludedFolders)
+        pendingScan = job
+        if (!scanMutex.tryLock()) return@withContext
         _isScanning.value = true
         try {
-            _songs.value = querySongs(context, folderFilter, excludedFolders)
+            while (true) {
+                val next = pendingScan ?: break
+                pendingScan = null
+                val (ctx, folders, excluded) = next
+                runCatching { querySongs(ctx, folders, excluded) }.onSuccess { _songs.value = it }
+            }
         } finally {
             _isScanning.value = false
+            scanMutex.unlock()
+        }
+        // 解锁后若刚好有新请求到达（未拿到锁且已退出循环），补跑一次
+        pendingScan?.let { next ->
+            scan(next.first, next.second, next.third)
         }
     }
 
     /** 列出（未过滤的）所有音频所在文件夹，供“指定扫描文件夹”使用。 */
     suspend fun discoverFolders(context: Context, excludedFolders: List<String> = emptyList()): List<Folder> =
         withContext(Dispatchers.IO) {
-            foldersOf(querySongs(context, excludedFolders = excludedFolders))
+            foldersOf(runCatching { querySongs(context, excludedFolders = excludedFolders) }.getOrDefault(emptyList()))
         }
 
     private fun isExcluded(path: String, excludedFolders: List<String>): Boolean =
         excludedFolders.any { ex -> path == ex || path.startsWith(ex.trimEnd('/') + "/") }
+
+    /** 生成 `目录/%` 形式的 LIKE 模式（转义 % _ \ 和单引号）。 */
+    private fun sqlLikeFolderPrefix(path: String): String {
+        val escaped = path.trimEnd('/')
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+            .replace("'", "''")
+        return "$escaped/%"
+    }
 
     private fun querySongs(
         context: Context,
@@ -79,7 +110,8 @@ object MediaRepository {
                 append(" AND (")
                 folderFilter.forEachIndexed { index, path ->
                     if (index > 0) append(" OR ")
-                    append("${MediaStore.Audio.Media.DATA} LIKE '${path.replace("'", "''")}%'")
+                    // 用 `<目录>/%` 做边界匹配，避免 /Music 误匹配 /Music2；并转义 LIKE 通配符
+                    append("${MediaStore.Audio.Media.DATA} LIKE '${sqlLikeFolderPrefix(path)}' ESCAPE '\\'")
                 }
                 append(")")
             }

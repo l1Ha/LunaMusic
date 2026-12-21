@@ -21,7 +21,9 @@ object PlaybackEventLog {
     private val _entries = MutableStateFlow<List<Entry>>(emptyList())
     val entries: StateFlow<List<Entry>> = _entries.asStateFlow()
 
-    private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+    /** SimpleDateFormat 非线程安全：每次格式化新建实例（日志量小，开销可忽略）。 */
+    private fun formatTimestamp(at: Long): String =
+        SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(at))
 
     fun log(message: String) {
         val entry = Entry(System.currentTimeMillis(), message)
@@ -31,10 +33,10 @@ object PlaybackEventLog {
     }
 
     fun asText(): String = synchronized(this) {
-        _entries.value.joinToString("\n") { "${timeFormat.format(Date(it.at))}  ${it.message}" }
+        _entries.value.joinToString("\n") { "${formatTimestamp(it.at)}  ${it.message}" }
     }
 
-    fun formatTime(at: Long): String = timeFormat.format(Date(at))
+    fun formatTime(at: Long): String = formatTimestamp(at)
 
     fun clear() {
         synchronized(this) { _entries.value = emptyList() }

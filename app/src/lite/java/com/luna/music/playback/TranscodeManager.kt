@@ -11,7 +11,7 @@ import java.io.File
 
 /**
  * lite 诊断版的占位实现：不包含 FFmpeg 依赖，WMA / APE 不支持转码播放。
- * 与 full 版保持相同 API，供 PlayerBridge 无差别调用。
+ * 与 full 版保持相同 API（含 suspend 的 transcode），供 PlayerBridge 无差别调用。
  */
 object TranscodeManager {
 
@@ -26,8 +26,12 @@ object TranscodeManager {
 
     fun hasCache(context: Context, song: Song): Boolean = false
 
+    fun invalidate(context: Context, song: Song) = Unit
+
+    fun clearCache(context: Context) = Unit
+
     fun playableUri(context: Context, song: Song): Uri = MediaRepository.uriFor(song.id)
 
     /** lite 版不支持转码。 */
-    fun transcode(context: Context, song: Song): File? = null
+    suspend fun transcode(context: Context, song: Song): File? = null
 }

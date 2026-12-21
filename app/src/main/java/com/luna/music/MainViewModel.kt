@@ -59,6 +59,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             // 必须等设置加载完成再扫描，否则 scanFolders / excludedFolders 还是默认空值
             loadState()
+            // 等扫描完成后再恢复队列：否则 songsByIds 拿不到曲目，断点续播会静默失败
             startScan()
             PlayerBridge.restoreSavedQueue()
         }
@@ -68,11 +69,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { startScan() }
     }
 
-    private fun startScan() {
+    private suspend fun startScan() {
         val s = _settings.value
-        viewModelScope.launch {
-            MediaRepository.scan(getApplication(), s.scanFolders, s.excludedFolders)
-        }
+        MediaRepository.scan(getApplication(), s.scanFolders, s.excludedFolders)
     }
 
     fun addScanFolder(path: String) {

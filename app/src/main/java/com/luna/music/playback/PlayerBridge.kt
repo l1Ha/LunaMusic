@@ -14,6 +14,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.luna.music.data.MediaRepository
 import com.luna.music.data.Song
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 fun Song.toMediaItem(context: Context): MediaItem {
     val md = MediaMetadata.Builder()
@@ -91,6 +93,26 @@ object PlayerBridge {
 
     /** 正在“报错→转码→重试”中的歌曲，防止同一首重复触发多条恢复流程 */
     private val pendingRetries = mutableSetOf<Long>()
+
+    // ---- 队列预热 / 请求代数 / 错误恢复 ----
+    /** 后台预热 worker（串行，一次只转一首） */
+    private var warmJob: Job? = null
+    private var warmGeneration = 0L
+    /** 最近一次触发预热的 (队列, 当前队列索引)，相同则不再重排 */
+    private var warmKey: Pair<List<Song>, Int>? = null
+    /** 本进程内预转码失败过的歌曲，避免反复重试 */
+    private val warmAttempted = ConcurrentHashMap.newKeySet<Long>()
+    /** 播放请求代数：用户每次点歌/切歌/清队列都会递增，过期的异步转码结果直接丢弃 */
+    private var playRequestGen = 0L
+    /** 每首歌的转码重试次数（损坏缓存最多重转 2 次） */
+    private val errorRetryCounts = HashMap<Long, Int>()
+    /** 已自动恢复过 IDLE 的歌曲（每首每进程只恢复一次，防止死循环） */
+    private val idleRecovered = ConcurrentHashMap.newKeySet<Long>()
+    private var connecting = false
+    private var restoreInFlight = false
+    private var restoreDone = false
+    /** 用户是否已经开始主动播放（用于防止恢复队列覆盖用户操作） */
+    private var userStartedPlayback = false
 
     // ---- 音频焦点丢失后的自动续播 ----
     /** 可由设置页开关（MainViewModel 同步），默认开启 */
@@ -167,13 +189,15 @@ object PlayerBridge {
             appContext = context.applicationContext
             stateStore = PlaybackStateStore(context.applicationContext)
         }
-        if (_controller.value != null) return
+        if (_controller.value != null || connecting) return
+        connecting = true
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val future = MediaController.Builder(context, token).buildAsync()
         future.addListener(
             {
                 try {
                     val c = future.get()
+                    connecting = false
                     c.addListener(listener)
                     _controller.value = c
                     _isPlaying.value = c.isPlaying
@@ -187,7 +211,10 @@ object PlayerBridge {
                         pendingQueue = null
                         playQueue(songs, index)
                     }
+                    // controller 就绪后尝试恢复上次队列（若扫描已完成；否则待扫描完成后再调一次）
+                    restoreSavedQueue()
                 } catch (e: Exception) {
+                    connecting = false
                     Log.e(TAG, "Failed to connect MediaController", e)
                 }
             },
@@ -221,6 +248,9 @@ object PlayerBridge {
                 scheduleFocusAutoResume()
             } else if (playWhenReady) {
                 cancelFocusAutoResume()
+            } else {
+                // 手动暂停 / 耳机断开等暂停：取消焦点续播探测，避免违背用户意图自动续播
+                cancelFocusAutoResume()
             }
         }
 
@@ -251,17 +281,20 @@ object PlayerBridge {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            // 意外进入 IDLE（如错误处理后的状态抖动）时，若当前特殊格式曲目已有完整缓存则恢复播放，
-            // 避免表现为"播放着突然停了"
+            // 意外进入 IDLE（如错误处理后的状态抖动）时，若当前特殊格式曲目已有完整缓存则恢复播放一次，
+            // 每首歌最多恢复一次，防止损坏缓存导致 seekTo→报错→IDLE 死循环；
+            // 仅在 playWhenReady 为 true 时恢复（不覆盖用户手动暂停/停止）。
             if (playbackState == Player.STATE_IDLE) {
                 val c = _controller.value ?: return
                 val idx = c.currentMediaItemIndex
-                val song = _queue.value.getOrNull(idx)
+                val song = currentSongOf(c)
                 val ctx = appContext
                 if (song != null && ctx != null &&
+                    c.playWhenReady &&
                     TranscodeManager.isUnsupported(song) &&
                     TranscodeManager.hasCache(ctx, song) &&
-                    song.id !in pendingRetries
+                    song.id !in pendingRetries &&
+                    idleRecovered.add(song.id)
                 ) {
                     PlaybackEventLog.log("↺ 意外空闲，自动恢复播放 [${song.title}]")
                     scope.launch {
@@ -278,33 +311,50 @@ object PlayerBridge {
         override fun onPlayerError(error: PlaybackException) {
             val c = _controller.value ?: return
             val idx = c.currentMediaItemIndex
-            val song = _queue.value.getOrNull(idx)
+            val song = currentSongOf(c)
             PlaybackEventLog.log("✖ 播放错误：${error.errorCodeName} ${error.message ?: ""} [${song?.title ?: "未知"}]")
             val ctx = appContext
-            // 未转码的 WMA/APE/WV：打开的是尚不存在的缓存文件，先转换再重试本曲，而不是跳过
-            if (song != null && ctx != null &&
-                TranscodeManager.isUnsupported(song) &&
-                !TranscodeManager.hasCache(ctx, song) &&
-                pendingRetries.add(song.id)
-            ) {
-                _toast.value = "正在转换 ${song.title}（WMA/APE → AAC），完成后自动播放…"
-                scope.launch {
-                    val ok = withContext(Dispatchers.IO) { TranscodeManager.transcode(ctx, song) } != null
-                    pendingRetries.remove(song.id)
-                    if (ok) {
-                        _controller.value?.let { p ->
-                            if (p.currentMediaItemIndex == idx) {
-                                p.seekTo(idx, 0L)
-                                p.prepare()
-                                p.play()
-                            }
-                        }
+            // 未转码 / 缓存损坏的 WMA/APE/WV：先转换（或重转）再重试本曲，而不是直接跳过。
+            // 每首歌最多重试 2 次（首次转换 + 一次缓存修复），超过后走通用的跳过逻辑。
+            if (song != null && ctx != null && TranscodeManager.isUnsupported(song)) {
+                val attempts = errorRetryCounts[song.id] ?: 0
+                if (attempts < 2 && pendingRetries.add(song.id)) {
+                    errorRetryCounts[song.id] = attempts + 1
+                    val hadCache = TranscodeManager.hasCache(ctx, song)
+                    _toast.value = if (hadCache) {
+                        "缓存可能已损坏，正在重新转换 ${song.title}…"
                     } else {
-                        _toast.value = "转码失败，已跳过 ${song.title}"
-                        skipNext(c, idx)
+                        "正在转换 ${song.title}（WMA/APE → AAC），完成后自动播放…"
                     }
+                    scope.launch {
+                        try {
+                            val ok = withContext(Dispatchers.IO) {
+                                if (hadCache) TranscodeManager.invalidate(ctx, song)
+                                TranscodeManager.transcode(ctx, song)
+                            } != null
+                            if (ok) {
+                                errorRetryCounts.remove(song.id)
+                                idleRecovered.remove(song.id)
+                                _controller.value?.let { p ->
+                                    if (p.currentMediaItemIndex == idx) {
+                                        val wasPlaying = p.playWhenReady
+                                        p.seekTo(idx, 0L)
+                                        p.prepare()
+                                        if (wasPlaying) p.play()
+                                    }
+                                }
+                            } else {
+                                _toast.value = "转码失败，已跳过 ${song.title}"
+                                skipNext(c, idx)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } finally {
+                            pendingRetries.remove(song.id)
+                        }
+                    }
+                    return
                 }
-                return
             }
             val hasNext = idx < c.mediaItemCount - 1
             _error.value = when {
@@ -327,32 +377,72 @@ object PlayerBridge {
         }
     }
 
-    private fun refreshCurrent() {
-        val c = _controller.value ?: return
-        val idx = c.currentMediaItemIndex
-        _currentIndex.value = idx
-        _currentSong.value = _queue.value.getOrNull(idx)
-        preTranscodeNext(idx)
+    /** 当前媒体项对应的队列歌曲：按 mediaId 查找，避免 shuffle 模式下时间线索引与原队列不一致导致错歌。 */
+    private fun currentSongOf(c: Player): Song? {
+        val id = c.currentMediaItem?.mediaId?.toLongOrNull()
+        if (id != null) {
+            return _queue.value.firstOrNull { it.id == id }
+        }
+        return _queue.value.getOrNull(c.currentMediaItemIndex)
     }
 
-    /** 后台预转码队列里接下来的特殊格式歌曲（最多 2 首），切歌时无需等待 */
-    private fun preTranscodeNext(fromIndex: Int) {
-        val ctx = appContext ?: return
+    /** 给定歌曲 id 在播放器时间线中的索引（shuffle 下与队列顺序不同）；找不到返回 -1。 */
+    private fun timelineIndexOf(c: Player, songId: Long): Int {
+        for (i in 0 until c.mediaItemCount) {
+            if (c.getMediaItemAt(i).mediaId == songId.toString()) return i
+        }
+        return -1
+    }
+
+    private fun refreshCurrent() {
+        val c = _controller.value ?: return
+        val song = currentSongOf(c)
+        val idx = if (song != null) {
+            _queue.value.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
+        } else {
+            c.currentMediaItemIndex
+        }
+        _currentIndex.value = idx
+        _currentSong.value = song
+        scheduleQueueWarm(idx)
+    }
+
+    /**
+     * 后台预热队列中尚未缓存的特殊格式歌曲：单个协程串行执行（一次只转一首，避免挤占 CPU），
+     * 从当前曲目之后按队列顺序循环遍历；队列或当前曲目变化时取消旧任务重启。
+     * 这样切到队列中任意一首 WMA/APE 时通常已完成转换，不会"停止且不恢复"。
+     */
+    private fun scheduleQueueWarm(fromIndex: Int) {
         val queue = _queue.value
-        for (offset in 1..2) {
-            val next = queue.getOrNull(fromIndex + offset) ?: return
-            if (!TranscodeManager.isUnsupported(next) || TranscodeManager.hasCache(ctx, next)) continue
-            if (next.id in TranscodeManager.activeIds.value) continue
-            scope.launch(Dispatchers.IO) {
+        if (queue.isEmpty()) return
+        val key = queue to fromIndex
+        if (key == warmKey) return
+        warmKey = key
+        warmJob?.cancel()
+        val gen = ++warmGeneration
+        val ctx = appContext ?: return
+        warmJob = scope.launch(Dispatchers.IO) {
+            val ordered = (1 until queue.size).map { offset -> queue[(fromIndex + offset) % queue.size] }
+            for (song in ordered) {
+                if (gen != warmGeneration) return@launch
+                if (!TranscodeManager.isUnsupported(song)) continue
+                if (TranscodeManager.hasCache(ctx, song)) continue
+                if (song.id in warmAttempted) continue
+                if (song.id in TranscodeManager.activeIds.value) continue
                 val startAt = System.currentTimeMillis()
-                runCatching { TranscodeManager.transcode(ctx, next) }
-                    .onSuccess { file ->
-                        if (file != null) {
-                            PlaybackEventLog.log("⟳ 预转码完成：${next.title}（${System.currentTimeMillis() - startAt}ms）")
-                        } else {
-                            PlaybackEventLog.log("✖ 预转码失败：${next.title}（${System.currentTimeMillis() - startAt}ms）")
-                        }
-                    }
+                val file = try {
+                    TranscodeManager.transcode(ctx, song)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (file == null) {
+                    warmAttempted.add(song.id)
+                    PlaybackEventLog.log("✖ 预转码失败：${song.title}（${System.currentTimeMillis() - startAt}ms）")
+                } else {
+                    PlaybackEventLog.log("⟳ 预转码完成：${song.title}（${System.currentTimeMillis() - startAt}ms）")
+                }
             }
         }
     }
@@ -411,15 +501,26 @@ object PlayerBridge {
             playQueueNow(songs, from)
             return
         }
+        val gen = ++playRequestGen
         _toast.value = "正在转换 ${song.title}（WMA/APE → AAC），完成后自动播放…"
         val startAt = System.currentTimeMillis()
         scope.launch {
-            val ok = withContext(Dispatchers.IO) { TranscodeManager.transcode(ctx, song) } != null
+            val ok = try {
+                withContext(Dispatchers.IO) { TranscodeManager.transcode(ctx, song) } != null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
             PlaybackEventLog.log(
                 if (ok) "⟳ 转码完成：${song.title}（${System.currentTimeMillis() - startAt}ms）"
                 else "✖ 转码失败：${song.title}（${System.currentTimeMillis() - startAt}ms）",
             )
+            // 转码期间用户已选择了别的歌曲/队列/清空了队列：丢弃这次过期结果
+            if (gen != playRequestGen) return@launch
             if (ok) {
+                errorRetryCounts.remove(song.id)
+                idleRecovered.remove(song.id)
                 playQueueNow(songs, from)
             } else if (from + 1 <= songs.lastIndex) {
                 // 这首转换失败：自动跳到下一首可播放的曲目，避免"点了一首却没声音"
@@ -434,6 +535,9 @@ object PlayerBridge {
     private fun playQueueNow(songs: List<Song>, startIndex: Int) {
         val c = _controller.value ?: return
         val ctx = appContext ?: return
+        userStartedPlayback = true
+        playRequestGen++
+        warmAttempted.clear()
         _queue.value = songs
         c.setMediaItems(songs.map { it.toMediaItem(ctx) }, startIndex, 0L)
         c.prepare()
@@ -450,11 +554,22 @@ object PlayerBridge {
         }
         val ctx = appContext ?: return
         if (TranscodeManager.isUnsupported(song) && !TranscodeManager.hasCache(ctx, song)) {
+            val queueRef = _queue.value
             _toast.value = "正在转换 ${song.title}…完成后插入队列"
             scope.launch {
-                val file = withContext(Dispatchers.IO) { TranscodeManager.transcode(ctx, song) }
-                if (file != null) insertNext(song)
-                else _toast.value = "转码失败，无法加入 ${song.title}"
+                val ok = try {
+                    withContext(Dispatchers.IO) { TranscodeManager.transcode(ctx, song) } != null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!ok) {
+                    _toast.value = "转码失败，无法加入 ${song.title}"
+                } else if (_queue.value === queueRef) {
+                    // 队列没被换掉才插入；期间用户换队列/清空则放弃，避免插错位置
+                    insertNext(song)
+                }
             }
             return
         }
@@ -473,7 +588,13 @@ object PlayerBridge {
 
     fun toggle() {
         val c = _controller.value ?: return
-        if (c.isPlaying) c.pause() else c.play()
+        if (c.isPlaying) {
+            // 用户主动暂停：取消焦点自动续播，避免稍后被系统自动续上
+            cancelFocusAutoResume()
+            c.pause()
+        } else {
+            c.play()
+        }
     }
 
     fun next() {
@@ -498,25 +619,43 @@ object PlayerBridge {
             !TranscodeManager.hasCache(ctx, song)
         ) {
             if (pendingRetries.add(song.id)) {
+                val gen = ++playRequestGen
                 _toast.value = "正在转换 ${song.title}（WMA/APE → AAC）…"
                 scope.launch {
-                    val ok = withContext(Dispatchers.IO) { TranscodeManager.transcode(ctx, song) } != null
-                    pendingRetries.remove(song.id)
-                    if (ok) {
-                        _controller.value?.let { p ->
-                            if (p.currentMediaItemIndex != index) {
-                                p.seekTo(index, 0L)
+                    try {
+                        val ok = try {
+                            withContext(Dispatchers.IO) { TranscodeManager.transcode(ctx, song) } != null
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        // 转码期间用户已切换其它歌曲/队列：丢弃过期结果
+                        if (gen != playRequestGen) return@launch
+                        if (ok) {
+                            errorRetryCounts.remove(song.id)
+                            idleRecovered.remove(song.id)
+                            _controller.value?.let { p ->
+                                val target = timelineIndexOf(p, song.id).let { if (it >= 0) it else index }
+                                if (p.currentMediaItemIndex != target) p.seekTo(target, 0L)
+                                if (p.playbackState == Player.STATE_IDLE) p.prepare()
                                 p.play()
                             }
+                        } else {
+                            _toast.value = "转码失败，无法播放 ${song.title}"
                         }
-                    } else {
-                        _toast.value = "转码失败，无法播放 ${song.title}"
+                    } finally {
+                        pendingRetries.remove(song.id)
                     }
                 }
             }
             return
         }
-        c.seekTo(index, 0L)
+        userStartedPlayback = true
+        playRequestGen++
+        val target = song?.let { timelineIndexOf(c, it.id) }?.takeIf { it >= 0 } ?: index
+        c.seekTo(target, 0L)
+        if (c.playbackState == Player.STATE_IDLE) c.prepare()
         c.play()
     }
 
@@ -544,12 +683,29 @@ object PlayerBridge {
 
     fun clearQueue() {
         val c = _controller.value ?: return
+        userStartedPlayback = true
+        playRequestGen++
+        warmJob?.cancel()
+        warmJob = null
+        warmKey = null
+        warmAttempted.clear()
+        pendingRetries.clear()
+        errorRetryCounts.clear()
+        idleRecovered.clear()
+        _error.value = null
+        _toast.value = null
         c.stop()
         c.clearMediaItems()
         _queue.value = emptyList()
         _currentSong.value = null
         _currentIndex.value = 0
         scope.launch { stateStore?.clear() }
+    }
+
+    /** 设置页清空转码缓存后调用：重置预热状态，下次播放会重新按需转换。 */
+    fun onCacheCleared() {
+        warmKey = null
+        warmAttempted.clear()
     }
 
     fun startSleepTimer(durationMs: Long) {
@@ -595,12 +751,20 @@ object PlayerBridge {
         val c = _controller.value ?: return
         val q = _queue.value
         if (q.isEmpty()) return
+        val currentId = c.currentMediaItem?.mediaId?.toLongOrNull()
+        val queueIndex = if (currentId != null) {
+            q.indexOfFirst { it.id == currentId }.takeIf { it >= 0 } ?: c.currentMediaItemIndex
+        } else {
+            c.currentMediaItemIndex
+        }
         scope.launch {
             stateStore?.save(
                 queueIds = q.map { it.id },
-                index = c.currentMediaItemIndex,
+                index = queueIndex,
                 positionMs = c.currentPosition,
                 speed = _speed.value,
+                shuffle = c.shuffleModeEnabled,
+                repeatMode = c.repeatMode,
             )
         }
     }
@@ -614,23 +778,46 @@ object PlayerBridge {
         }
     }
 
+    /**
+     * 恢复上次播放队列（断点续播）。可在 controller 连接后 / 扫描完成后重复调用：
+     * 只有 controller 就绪且曲库扫描出对应歌曲时才真正恢复，避免启动竞态导致续播静默失效。
+     */
     fun restoreSavedQueue() {
+        if (restoreDone || restoreInFlight) return
         val c = _controller.value ?: return
-        if (_queue.value.isNotEmpty()) return
+        val ctx = appContext ?: return
+        if (_queue.value.isNotEmpty() || userStartedPlayback) {
+            restoreDone = true
+            return
+        }
+        restoreInFlight = true
         scope.launch {
-            val saved = stateStore?.load() ?: return@launch
-            val songs = MediaRepository.songsByIds(saved.queueIds)
-            if (songs.isEmpty()) return@launch
-            val ctx = appContext ?: return@launch
-            _queue.value = songs
-            val index = saved.index.coerceIn(0, songs.lastIndex)
-            c.setMediaItems(songs.map { it.toMediaItem(ctx) }, index, saved.positionMs)
-            c.prepare()
-            if (saved.speed != 1f) {
-                c.playbackParameters = PlaybackParameters(saved.speed)
-                _speed.value = saved.speed
+            try {
+                val saved = stateStore?.load() ?: return@launch
+                if (_queue.value.isNotEmpty() || userStartedPlayback) {
+                    restoreDone = true
+                    return@launch
+                }
+                val songs = MediaRepository.songsByIds(saved.queueIds)
+                if (songs.isEmpty()) return@launch  // 曲库未扫描完或歌曲已不存在，等下一次调用
+                // 按歌曲 id 对齐索引：即使前面有歌被删除，也恢复到原来那首歌
+                val currentId = saved.queueIds.getOrNull(saved.index)
+                val idx = songs.indexOfFirst { it.id == currentId }.takeIf { it >= 0 }
+                    ?: saved.index.coerceIn(0, songs.lastIndex)
+                _queue.value = songs
+                c.setMediaItems(songs.map { it.toMediaItem(ctx) }, idx, saved.positionMs)
+                c.shuffleModeEnabled = saved.shuffle
+                c.repeatMode = saved.repeatMode
+                c.prepare()
+                if (saved.speed != 1f) {
+                    c.playbackParameters = PlaybackParameters(saved.speed)
+                    _speed.value = saved.speed
+                }
+                restoreDone = true
+                refreshCurrent()
+            } finally {
+                restoreInFlight = false
             }
-            refreshCurrent()
         }
     }
 }

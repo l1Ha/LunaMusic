@@ -43,6 +43,7 @@ import com.luna.music.BuildConfig
 import com.luna.music.MainViewModel
 import com.luna.music.data.ThemeMode
 import com.luna.music.data.UpdateManager
+import com.luna.music.playback.PlayerBridge
 import com.luna.music.playback.TranscodeManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -185,7 +186,8 @@ fun SettingsScreen(
                     OutlinedButton(onClick = {
                         scope.launch {
                             transcodedBytes = withContext(Dispatchers.IO) {
-                                TranscodeManager.cacheDir(context).listFiles()?.forEach { it.delete() }
+                                TranscodeManager.clearCache(context)
+                                PlayerBridge.onCacheCleared()
                                 0L
                             }
                         }
@@ -310,10 +312,19 @@ fun SettingsScreen(
                     updateStatus = UpdateManager.UpdateStatus.Downloading
                     scope.launch {
                         val file = UpdateManager.download(context, available.release)
-                        if (file != null && UpdateManager.installApk(context, file)) {
-                            updateStatus = UpdateManager.UpdateStatus.Idle
-                        } else {
-                            updateStatus = UpdateManager.UpdateStatus.Error("下载或安装失败，请重试")
+                        if (file == null) {
+                            updateStatus = UpdateManager.UpdateStatus.Error("下载失败，请检查网络后重试")
+                            return@launch
+                        }
+                        when (UpdateManager.installApk(context, file)) {
+                            UpdateManager.InstallResult.STARTED ->
+                                updateStatus = UpdateManager.UpdateStatus.Idle
+                            UpdateManager.InstallResult.NEED_PERMISSION ->
+                                updateStatus = UpdateManager.UpdateStatus.Error(
+                                    "请先允许“安装未知应用”，授权后再次点“下载”即可安装",
+                                )
+                            UpdateManager.InstallResult.FAILED ->
+                                updateStatus = UpdateManager.UpdateStatus.Error("安装包无法打开，请重试")
                         }
                     }
                 }) { Text("下载") }
