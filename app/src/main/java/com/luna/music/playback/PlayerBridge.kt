@@ -14,6 +14,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.luna.music.data.MediaRepository
 import com.luna.music.data.Song
+import com.luna.music.widget.PlaybackWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -226,6 +227,7 @@ object PlayerBridge {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _isPlaying.value = isPlaying
             if (!isPlaying) persistState()
+            appContext?.let { PlaybackWidgetProvider.updateAll(it) }
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -257,6 +259,7 @@ object PlayerBridge {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             refreshCurrent()
             persistState()
+            appContext?.let { PlaybackWidgetProvider.updateAll(it) }
             _currentSong.value?.let {
                 PlaybackEventLog.log("→ 切歌：${it.title}")
             }

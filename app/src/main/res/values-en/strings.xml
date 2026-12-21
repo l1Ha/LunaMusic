@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LunaMusic</string>
+    <string name="widget_label">LunaMusic playback</string>
+    <string name="widget_idle">Not playing</string>
+    <string name="widget_prev">Previous</string>
+    <string name="widget_toggle">Play/Pause</string>
+    <string name="widget_next">Next</string>
+</resources>

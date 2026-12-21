@@ -3,6 +3,8 @@ package com.luna.music.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -43,6 +45,7 @@ import com.luna.music.BuildConfig
 import com.luna.music.MainViewModel
 import com.luna.music.data.ThemeMode
 import com.luna.music.data.UpdateManager
+import com.luna.music.lyrics.LyricsLoader
 import com.luna.music.playback.PlayerBridge
 import com.luna.music.playback.TranscodeManager
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +59,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onOpenScanFolders: () -> Unit,
     onOpenPlaybackLog: () -> Unit = {},
+    onOpenEqualizer: () -> Unit = {},
 ) {
     val settings by vm.settings.collectAsState()
     val isScanning by vm.isScanning.collectAsState()
@@ -63,6 +67,20 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var updateStatus by remember { mutableStateOf<UpdateManager.UpdateStatus>(UpdateManager.UpdateStatus.Idle) }
+    val lyricsFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            LyricsLoader.clearCache()
+            vm.updateSettings { it.copy(lyricsTreeUri = uri.toString()) }
+        }
+    }
 
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
@@ -195,6 +213,34 @@ fun SettingsScreen(
                 }
             }
 
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { lyricsFolderLauncher.launch(null) }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("歌词文件夹", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        if (settings.lyricsTreeUri.isBlank()) {
+                            "未设置 · 同名 .lrc 需与歌曲同目录；Android 11+ 建议在此授权歌词所在文件夹"
+                        } else {
+                            "已授权歌词文件夹（保存同名 .lrc 后自动匹配）"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (settings.lyricsTreeUri.isNotBlank()) {
+                    TextButton(onClick = {
+                        LyricsLoader.clearCache()
+                        vm.updateSettings { it.copy(lyricsTreeUri = "") }
+                    }) { Text("清除") }
+                }
+                Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+
             HorizontalDivider(Modifier.padding(vertical = 12.dp))
             SectionTitle("播放")
             Row(
@@ -217,6 +263,23 @@ fun SettingsScreen(
                         vm.updateSettings { s -> s.copy(autoResumeAfterFocusLoss = checked) }
                     },
                 )
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenEqualizer)
+                    .padding(vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("均衡器与音效", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "预设、自定义频段、低音增强、环绕声（播放时实时生效，设置会自动保存）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
             HorizontalDivider(Modifier.padding(vertical = 12.dp))

@@ -9,7 +9,10 @@ import com.luna.music.data.Playlist
 import com.luna.music.data.SettingsStore
 import com.luna.music.data.Song
 import com.luna.music.data.sortSongs
+import com.luna.music.playback.AudioFx
 import com.luna.music.playback.PlayerBridge
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,9 +38,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isScanning = MediaRepository.isScanning
 
     private var stateLoaded = false
+    private var eqSaveJob: Job? = null
 
     init {
         viewModelScope.launch { loadState() }
+        // 音效设置变化 → 防抖后持久化
+        AudioFx.stateListener = { st ->
+            eqSaveJob?.cancel()
+            eqSaveJob = viewModelScope.launch {
+                delay(300)
+                updateSettings {
+                    it.copy(
+                        eqEnabled = st.enabled,
+                        eqPreset = st.preset,
+                        eqBandLevels = st.bandLevels,
+                        eqBass = st.bass,
+                        eqVirtualizer = st.virtualizer,
+                    )
+                }
+            }
+        }
     }
 
     /** 设置/收藏/播放列表只加载一次；权限流程与初始化都可能触发，先到先得，后到的直接跳过。 */
@@ -50,6 +70,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _favorites.value = favorites
         _playlists.value = playlists
         PlayerBridge.autoResumeAfterFocusLoss = settings.autoResumeAfterFocusLoss
+        AudioFx.restore(
+            AudioFx.State(
+                enabled = settings.eqEnabled,
+                preset = settings.eqPreset,
+                bandLevels = settings.eqBandLevels,
+                bass = settings.eqBass,
+                virtualizer = settings.eqVirtualizer,
+            ),
+        )
         stateLoaded = true
     }
 

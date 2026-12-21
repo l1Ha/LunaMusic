@@ -44,6 +44,7 @@ import com.luna.music.ui.components.EmptyState
 @Composable
 fun EqualizerScreen(onBack: () -> Unit) {
     val ready by AudioFx.ready.collectAsState()
+    val levelRange = remember(ready) { AudioFx.levelRange() }
 
     var enabled by remember { mutableStateOf(false) }
     var levels by remember { mutableStateOf(listOf<Int>()) }
@@ -55,11 +56,13 @@ fun EqualizerScreen(onBack: () -> Unit) {
 
     LaunchedEffect(ready) {
         if (ready) {
-            enabled = AudioFx.enabled
-            levels = AudioFx.bandLevels()
+            val state = AudioFx.snapshot()
+            enabled = state.enabled
+            levels = state.bandLevels.ifEmpty { AudioFx.bandLevels() }
             presets = AudioFx.presetNames()
-            bass = AudioFx.bassStrength()
-            virtual = AudioFx.virtualizerStrength()
+            selectedPreset = state.preset
+            bass = state.bass
+            virtual = state.virtualizer
         }
     }
 
@@ -154,7 +157,7 @@ fun EqualizerScreen(onBack: () -> Unit) {
                                     enabled = true
                                 }
                             },
-                            valueRange = -1500f..1500f,
+                            valueRange = levelRange[0].toFloat()..levelRange[1].toFloat(),
                             modifier = Modifier.weight(1f),
                         )
                         Text(

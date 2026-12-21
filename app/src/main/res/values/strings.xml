@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LunaMusic</string>
+    <string name="widget_label">LunaMusic 播放控制</string>
+    <string name="widget_idle">未在播放</string>
+    <string name="widget_prev">上一首</string>
+    <string name="widget_toggle">播放/暂停</string>
+    <string name="widget_next">下一首</string>
 </resources>

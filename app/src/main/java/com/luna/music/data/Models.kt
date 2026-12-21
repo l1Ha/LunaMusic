@@ -68,6 +68,14 @@ data class AppSettings(
     val excludedFolders: List<String> = emptyList(),
     // 被来电/其他应用抢占音频焦点后，焦点释放时自动继续播放
     val autoResumeAfterFocusLoss: Boolean = true,
+    // 音效（均衡器）持久化
+    val eqEnabled: Boolean = false,
+    val eqPreset: Int = -1,
+    val eqBandLevels: List<Int> = emptyList(),
+    val eqBass: Int = 0,
+    val eqVirtualizer: Int = 0,
+    // 歌词文件夹（SAF tree URI）：Android 11+ 读非媒体 .lrc 需要授权目录
+    val lyricsTreeUri: String = "",
 )
 
 enum class ThemeMode(val label: String) {

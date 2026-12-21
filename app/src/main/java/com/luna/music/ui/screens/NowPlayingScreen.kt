@@ -65,8 +65,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
 import com.luna.music.MainViewModel
@@ -107,8 +111,11 @@ fun NowPlayingScreen(
     var dragging by remember { mutableStateOf(false) }
     var dragPositionMs by remember { mutableFloatStateOf(0f) }
 
-    val lyrics by produceState<Lyrics?>(initialValue = null, key1 = song.id) {
-        value = withContext(Dispatchers.IO) { LyricsLoader.load(song) }
+    val appContext = LocalContext.current
+    val settings by vm.settings.collectAsState()
+    val lyricsTreeUri = settings.lyricsTreeUri
+    val lyrics by produceState<Lyrics?>(initialValue = null, key1 = song.id, key2 = lyricsTreeUri) {
+        value = withContext(Dispatchers.IO) { LyricsLoader.load(appContext, song, lyricsTreeUri) }
     }
 
     // 封面横滑切歌：页数 = 队列长度，翻到哪页就播放哪首
@@ -543,29 +550,79 @@ private fun LyricsPane(
     ) {
         if (!lyrics.synced) {
             items(lyrics.lines) { line ->
-                Text(
-                    line.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
+                Column(
+                    Modifier
                         .fillMaxWidth()
                         .padding(vertical = 8.dp),
-                )
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        line.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                    )
+                    line.translation?.takeIf { it.isNotBlank() }?.let { tr ->
+                        Text(
+                            tr,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
             }
         } else {
             itemsIndexed(lyrics.lines) { index, line ->
                 val active = index == currentLine
-                Text(
-                    line.text.ifEmpty { "···" },
-                    style = if (active) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyLarge,
-                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
+                Column(
+                    Modifier
                         .fillMaxWidth()
                         .clickable { PlayerBridge.seekTo(line.timeMs) }
                         .padding(vertical = 10.dp, horizontal = 8.dp),
-                )
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    if (active && line.words.isNotEmpty()) {
+                        // 增强 LRC：按逐字时间高亮已唱部分（卡拉OK式）
+                        val sung = buildAnnotatedString {
+                            line.words.forEach { w ->
+                                val passed = w.timeMs <= positionMs
+                                withStyle(
+                                    SpanStyle(
+                                        color = if (passed) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                                        },
+                                    ),
+                                ) {
+                                    append(w.text)
+                                }
+                            }
+                        }
+                        Text(
+                            sung,
+                            style = MaterialTheme.typography.titleLarge,
+                            textAlign = TextAlign.Center,
+                        )
+                    } else {
+                        Text(
+                            line.text.ifEmpty { "···" },
+                            style = if (active) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyLarge,
+                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    line.translation?.takeIf { it.isNotBlank() }?.let { tr ->
+                        Text(
+                            tr,
+                            style = if (active) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                }
             }
         }
     }

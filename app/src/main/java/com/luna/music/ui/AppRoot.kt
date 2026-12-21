@@ -272,6 +272,7 @@ fun AppRoot(vm: MainViewModel) {
                             onBack = { detail = null },
                             onOpenScanFolders = { openDetail(Detail.ScanFolders) },
                             onOpenPlaybackLog = { openDetail(Detail.PlaybackLog) },
+                            onOpenEqualizer = { openDetail(Detail.Equalizer) },
                         )
                         Detail.Equalizer -> EqualizerScreen(
                             onBack = { detail = null },
